@@ -2552,6 +2552,27 @@ bool Storage::isSpentByIndexEnabled() const
     return options->spentByIndex.enabled;
 }
 
+namespace {
+/// Shared primitive: enqueue spent_by entries for one block into `batch`. Used by both forward sync and backfill.
+void putSpentByEntriesForBlockToBatch(rocksdb::WriteBatch &batch, rocksdb::ColumnFamilyHandle *spentByCF,
+                                      const TxNum blockTxNum0, const std::vector<Storage::SpentByEntry> &entries,
+                                      std::vector<QByteArray> *spentByKeysOut = nullptr,
+                                      const QString &errPrefix = "Failed to write spent_by entry")
+{
+    if (spentByKeysOut)
+        spentByKeysOut->reserve(spentByKeysOut->size() + entries.size());
+
+    for (const auto &entry : entries) {
+        const TxNum spendingTxNum = blockTxNum0 + entry.txIdxInBlock;
+        GenericBatchPut(batch, spentByCF, entry.txoKey,
+                        CompactTXO(spendingTxNum, entry.vinIdx).toBytes(true, false),
+                        errPrefix);
+        if (spentByKeysOut)
+            spentByKeysOut->emplace_back(entry.txoKey);
+    }
+}
+} // namespace
+
 std::optional<Storage::SpentByInfo> Storage::getSpentBy(const TXO &txo) const
 {
     if (!isSpentByIndexEnabled())
@@ -2605,6 +2626,22 @@ void Storage::addSpentByDataForBlock(BlockHeight height, const BlockHash &blockH
 {
     ExclusiveLockGuard g(p->blocksLock);
 
+    // Validate that caller-provided hash still matches the DB's chain at this height.
+    QString hdrErr;
+    const auto optHeader = headerForHeight_nolock(height, &hdrErr);
+    if (!optHeader) {
+        throw DatabaseError(QString("Failed to read header %1 for spent_by backfill: %2")
+                            .arg(height)
+                            .arg(hdrErr));
+    }
+    const auto dbHash = BTC::HashRev(*optHeader);
+    if (dbHash != blockHash) {
+        throw DatabaseError(QString("spent_by backfill hash mismatch at height %1: caller=%2, db=%3")
+                            .arg(height)
+                            .arg(QString::fromLatin1(Util::ToHexFast(blockHash)))
+                            .arg(QString::fromLatin1(Util::ToHexFast(dbHash))));
+    }
+
     // Look up BlkInfo to get txNum0 for this block
     static const QString blkInfoErr("Failed to read BlkInfo for spent_by backfill");
     const auto blkInfo = GenericDBGetFailIfMissing<BlkInfo>(p->db, p->db.blkinfo,
@@ -2613,13 +2650,22 @@ void Storage::addSpentByDataForBlock(BlockHeight height, const BlockHash &blockH
     const TxNum txNum0 = blkInfo.txNum0;
 
     rocksdb::WriteBatch batch;
+    std::vector<QByteArray> spentByKeys;
     static const QString spentByErr("Failed to write spent_by entry during backfill");
+    putSpentByEntriesForBlockToBatch(batch, p->db.spent_by, txNum0, entries, &spentByKeys, spentByErr);
 
-    for (const auto &entry : entries) {
-        const TxNum spendingTxNum = txNum0 + entry.txIdxInBlock;
-        GenericBatchPut(batch, p->db.spent_by, entry.txoKey,
-                        CompactTXO(spendingTxNum, entry.vinIdx).toBytes(true, false),
-                        spentByErr);
+    // If undo exists for this height, patch it with the same spent_by keys so rollback is isomorphic with forward sync.
+    const auto undoKey = SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(height));
+    static const QString undoReadErr("Failed to read undo during spent_by backfill");
+    if (auto optUndo = GenericDBGet<UndoInfo>(p->db, p->db.undo, undoKey, /*missingOk=*/true, undoReadErr, false, p->db.defReadOpts);
+            optUndo.has_value()) {
+        auto &undo = *optUndo;
+        if (undo.height != height || undo.hash != blockHash) {
+            throw DatabaseError(QString("Undo sanity mismatch during spent_by backfill at height %1").arg(height));
+        }
+        undo.spentByKeys = std::move(spentByKeys);
+        static const QString undoWriteErr("Failed to update undo spent_by keys during backfill");
+        GenericBatchPut(batch, p->db.undo, undoKey, undo, undoWriteErr);
     }
 
     // Update synced height in the same batch
@@ -3842,6 +3888,11 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
 
                     // add spends (process inputs)
                     const bool spentByEnabled = isSpentByIndexEnabled();
+                    std::vector<SpentByEntry> spentByEntries;
+                    if (spentByEnabled) {
+                        const auto nIns = ppb->inputs.size();
+                        spentByEntries.reserve(nIns > 0u ? nIns - 1u : 0u); // skip coinbase
+                    }
                     unsigned inum = 0;
                     for (auto & in : ppb->inputs) {
                         const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
@@ -3853,13 +3904,12 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                                 Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
                             // still need spent_by entry for same-block spends
                             if (spentByEnabled) {
-                                const TxNum spendingTxNum = blockTxNum0 + in.txIdx;
                                 const IONum vinIdx = *ppb->numForInputIdx(inum);
-                                const auto txoKey = txo.toBytes(true);
-                                GenericBatchPut(batch, p->db.spent_by, txoKey,
-                                                CompactTXO(spendingTxNum, vinIdx).toBytes(true, false),
-                                                "Failed to write spent_by entry (same-block)");
-                                if (undo) undo->spentByKeys.emplace_back(txoKey);
+                                spentByEntries.push_back(SpentByEntry{
+                                    .txoKey = txo.toBytes(true),
+                                    .txIdxInBlock = in.txIdx,
+                                    .vinIdx = vinIdx,
+                                });
                             }
                         } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
                             const TXOInfo & info = *opt;
@@ -3885,13 +3935,12 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                                 undo->delUndos.emplace_back(txo, info);
                             }
                             if (spentByEnabled) {
-                                const TxNum spendingTxNum = blockTxNum0 + in.txIdx;
                                 const IONum vinIdx = *ppb->numForInputIdx(inum);
-                                const auto txoKey = txo.toBytes(true);
-                                GenericBatchPut(batch, p->db.spent_by, txoKey,
-                                                CompactTXO(spendingTxNum, vinIdx).toBytes(true, false),
-                                                "Failed to write spent_by entry");
-                                if (undo) undo->spentByKeys.emplace_back(txoKey);
+                                spentByEntries.push_back(SpentByEntry{
+                                    .txoKey = txo.toBytes(true),
+                                    .txIdxInBlock = in.txIdx,
+                                    .vinIdx = vinIdx,
+                                });
                             }
                             // Enqueue deletion from db
                             utxoBatch.remove(txo, info.hashX, CompactTXO(info.txNum, txo.outN)); // enqueue deletion
@@ -3905,6 +3954,11 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             throw InternalError(s);
                         }
                         ++inum;
+                    }
+
+                    if (spentByEnabled && !spentByEntries.empty()) {
+                        putSpentByEntriesForBlockToBatch(batch, p->db.spent_by, blockTxNum0, spentByEntries,
+                                                         undo ? &undo->spentByKeys : nullptr);
                     }
                 }
 
