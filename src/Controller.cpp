@@ -1345,6 +1345,14 @@ void Controller::process(bool beSilentIfUpToDate)
                     }
                 }
             }
+            // Enable spent_by mempool reverse index if the feature is on
+            if (storage->isSpentByIndexEnabled()) {
+                if (auto [mempool, sharedLock] = storage->mempool(); !mempool.spentByEnabled) {
+                    sharedLock.unlock();
+                    if (auto [mutableMempool, lock] = storage->mutableMempool(); !mutableMempool.spentByEnabled)
+                        mutableMempool.spentByEnabled = true;
+                }
+            }
         }
 
         auto task = newTask<SynchMempoolTask>(true, this, storage, masterNotifySubsFlag, mempoolIgnoreTxns);

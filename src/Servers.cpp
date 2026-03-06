@@ -2274,8 +2274,28 @@ void Server::rpc_blockchain_transaction_get(Client *c, const RPC::BatchId batchI
         verbose = verbArg;
     }
     generic_async_to_bitcoind(c, batchId, m.id, "getrawtransaction", QVariantList{ Util::ToHexFast(txHash), verbose },
-        // use the default success func, which just echoes the bitcoind reply to the client
-        BitcoinDSuccessFunc(),
+        // success func: augment verbose responses with spent_by info
+        [this, verbose, txHash](const RPC::Message &reply) -> BitcoinDSuccessFuncResult {
+            if (!verbose || !storage->isSpentByIndexEnabled())
+                return reply.result(); // raw hex or feature disabled, pass through
+
+            QVariantMap result = reply.result().toMap();
+            QVariantList vout = result.value("vout").toList();
+            for (int i = 0; i < vout.size(); ++i) {
+                QVariantMap entry = vout[i].toMap();
+                const IONum n = entry.value("n").toUInt();
+                const TXO txo{.txHash = txHash, .outN = n};
+                if (auto info = storage->getSpentBy(txo)) {
+                    QVariantMap spentBy;
+                    spentBy["txid"] = Util::ToHexFast(info->spendingTxHash);
+                    spentBy["vin"] = static_cast<qulonglong>(info->vinIndex);
+                    entry["spent_by"] = spentBy;
+                    vout[i] = entry;
+                }
+            }
+            result["vout"] = vout;
+            return QVariant{result};
+        },
         // error func, throw an RPCError
         [](const RPC::Message & errResponse) {
             // EX does this weird thing.. we do it too for now until we can verify not doing it won't break old EC

@@ -295,6 +295,11 @@ public:
     // config: pidfile
     QString pidFileAbsPath; ///< If non-empty, app will write PID to this file and delete this file on shutdown
 
+    // spent_by index
+    struct SpentByIndex {
+        bool enabled = false; ///< default off; user opts in via config: spent_by_index = true
+    } spentByIndex;
+
     // RPA-related (all grouped together in this struct)
     struct Rpa {
         // CLI: --rpa

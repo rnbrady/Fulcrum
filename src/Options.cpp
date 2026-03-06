@@ -192,6 +192,9 @@ QVariantMap Options::toMap() const
     // pidfile
     m["pidfile"] = pidFileAbsPath;
 
+    // spent_by_index
+    m["spent_by_index"] = spentByIndex.enabled;
+
     // RPA-related
     m["rpa"] = rpa.enabledSpecToString();
     m["rpa_max_history"] = rpa.maxHistory;

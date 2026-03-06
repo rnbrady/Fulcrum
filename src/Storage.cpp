@@ -496,6 +496,7 @@ namespace {
         ScriptHashSet scriptHashes;
         std::vector<UTXOAddUndo> addUndos;
         std::vector<UTXODelUndo> delUndos;
+        std::vector<QByteArray> spentByKeys; ///< TXO keys written to spent_by CF (for undo)
 
         uint16_t deserVersion = 0u; ///< Only ever read-in from db, never written out (we write out the latest version always)
 
@@ -504,7 +505,7 @@ namespace {
         [[maybe_unused]] bool operator==(const UndoInfo &) const; // for debug ser/deser
 
         bool isValid() const { return hash.size() == HashLen; } ///< cheap, imperfect check for validity
-        void clear() { height = 0; hash.clear(); blkInfo = BlkInfo(); scriptHashes.clear(); addUndos.clear(); delUndos.clear(); deserVersion = 0u; }
+        void clear() { height = 0; hash.clear(); blkInfo = BlkInfo(); scriptHashes.clear(); addUndos.clear(); delUndos.clear(); spentByKeys.clear(); deserVersion = 0u; }
     };
 
     QString UndoInfo::toDebugString() const {
@@ -1152,7 +1153,7 @@ struct Storage::Pvt
         const rocksdb::WriteOptions defWriteOpts; ///< avoid creating this each time
 
         rocksdb::Options opts;
-        rocksdb::ColumnFamilyOptions shistOpts, txhash2txnumOpts,txnum2txhashOpts, headersOpts, utxosetOpts;
+        rocksdb::ColumnFamilyOptions shistOpts, txhash2txnumOpts,txnum2txhashOpts, headersOpts, utxosetOpts, spentByOpts;
         std::weak_ptr<rocksdb::Cache> blockCache; ///< shared across all dbs, caps total block cache size across all db instances
         std::weak_ptr<rocksdb::WriteBufferManager> writeBufferManager; ///< shared across all dbs, caps total memtable buffer size across all db instances
 
@@ -1169,7 +1170,8 @@ struct Storage::Pvt
                                     *txnum2txhash{}, // mapping of txNum -> 32-byte hashes
                                     *headers{}, // all blockchain headers
                                     *txhash2txnum{}, // new: index of txhash -> txNumsFile
-                                    *rpa{}; // new: height -> Rpa::PrefixTable
+                                    *rpa{}, // new: height -> Rpa::PrefixTable
+                                    *spent_by{}; // TXO -> CompactTXO (spending txNum + vinIdx)
 
         // DBRecordArrays (formerly RecordFiles), these rely on the `db` and ColumnFamilyHandles above being properly opened.
         std::unique_ptr<DBRecordArray> txNumsDRA;
@@ -1194,6 +1196,7 @@ struct Storage::Pvt
             { "txhash2txnum",       {.handle = txhash2txnum, .options = txhash2txnumOpts} },
             // Note: For Fulc1x import to work 100%, `rpa` below must come *after* `headers` above
             { "rpa",                {.handle = rpa,          .options = opts} },
+            { "spent_by",           {.handle = spent_by,     .options = spentByOpts} },
         };
         auto colFamsTableFind(std::string_view name) {
             return std::find_if(colFamsTable.begin(), colFamsTable.end(),
@@ -1521,7 +1524,7 @@ void Storage::openOrCreateDB(bool bulkLoad)
     rocksdb::Options & opts(p->db.opts);
     rocksdb::ColumnFamilyOptions &shistOpts(p->db.shistOpts), &txhash2txnumOpts(p->db.txhash2txnumOpts),
                                  &txnum2txhashOpts(p->db.txnum2txhashOpts), &headersOpts(p->db.headersOpts),
-                                 &utxosetOpts(p->db.utxosetOpts);
+                                 &utxosetOpts(p->db.utxosetOpts), &spentByOpts(p->db.spentByOpts);
     opts.IncreaseParallelism(std::min<int>(16, Util::getNPhysicalProcessors()));
     opts.OptimizeLevelStyleCompaction();
     opts.atomic_flush = true; // flush atomically across all column families
@@ -1604,6 +1607,9 @@ void Storage::openOrCreateDB(bool bulkLoad)
 
     utxosetOpts = opts;
     OptimizeForPointLookup(utxosetOpts);
+
+    spentByOpts = opts;
+    OptimizeForPointLookup(spentByOpts);
 
     using ColFamsTableRow = decltype(p->db.colFamsTable)::value_type;
     std::map<ColFamsTableRow::first_type, ColFamsTableRow::second_type> colFamsNeeded;
@@ -2538,6 +2544,45 @@ void Storage::setCoin(const QString &coin) {
     if (!coin.isEmpty())
         Log() << "Coin: " << coin;
     save(SaveItem::Meta);
+}
+
+bool Storage::isSpentByIndexEnabled() const
+{
+    return options->spentByIndex.enabled;
+}
+
+std::optional<Storage::SpentByInfo> Storage::getSpentBy(const TXO &txo) const
+{
+    if (!isSpentByIndexEnabled())
+        return std::nullopt;
+
+    // 1. Check mempool first (shared lock)
+    {
+        auto [mempool, lock] = this->mempool();
+        if (auto it = mempool.spentByMap.find(txo); it != mempool.spentByMap.end()) {
+            const auto & [spendingTxHash, vinIdx] = it->second;
+            return SpentByInfo{.spendingTxHash = spendingTxHash, .vinIndex = vinIdx};
+        }
+    }
+
+    // 2. Check spent_by CF in DB
+    const auto txoKey = txo.toBytes(true);
+    auto opt = GenericDBGet<QByteArray>(p->db, p->db.spent_by, txoKey, /*missingOk=*/true,
+                                        "Failed to read spent_by entry", false, p->db.defReadOpts);
+    if (!opt.has_value())
+        return std::nullopt;
+
+    // Deserialize CompactTXO (9 bytes: 6-byte txNum + 3-byte vinIdx, little-endian)
+    const CompactTXO ctxo = CompactTXO::fromBytes(*opt, /*bigEndian=*/false);
+    if (!ctxo.isValid())
+        return std::nullopt;
+
+    // Resolve txNum -> txHash
+    auto optHash = hashForTxNum(ctxo.txNum());
+    if (!optHash.has_value())
+        return std::nullopt;
+
+    return SpentByInfo{.spendingTxHash = *optHash, .vinIndex = ctxo.N()};
 }
 
 bool Storage::isRpaEnabled() const
@@ -3749,6 +3794,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                     }
 
                     // add spends (process inputs)
+                    const bool spentByEnabled = isSpentByIndexEnabled();
                     unsigned inum = 0;
                     for (auto & in : ppb->inputs) {
                         const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
@@ -3758,6 +3804,16 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
                             if constexpr (debugPrt)
                                 Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
+                            // still need spent_by entry for same-block spends
+                            if (spentByEnabled) {
+                                const TxNum spendingTxNum = blockTxNum0 + in.txIdx;
+                                const IONum vinIdx = *ppb->numForInputIdx(inum);
+                                const auto txoKey = txo.toBytes(true);
+                                GenericBatchPut(batch, p->db.spent_by, txoKey,
+                                                CompactTXO(spendingTxNum, vinIdx).toBytes(true, false),
+                                                "Failed to write spent_by entry (same-block)");
+                                if (undo) undo->spentByKeys.emplace_back(txoKey);
+                            }
                         } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
                             const TXOInfo & info = *opt;
                             if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
@@ -3780,6 +3836,15 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             }
                             if (undo) { // save undo info, if we are in saveUndo mode
                                 undo->delUndos.emplace_back(txo, info);
+                            }
+                            if (spentByEnabled) {
+                                const TxNum spendingTxNum = blockTxNum0 + in.txIdx;
+                                const IONum vinIdx = *ppb->numForInputIdx(inum);
+                                const auto txoKey = txo.toBytes(true);
+                                GenericBatchPut(batch, p->db.spent_by, txoKey,
+                                                CompactTXO(spendingTxNum, vinIdx).toBytes(true, false),
+                                                "Failed to write spent_by entry");
+                                if (undo) undo->spentByKeys.emplace_back(txoKey);
                             }
                             // Enqueue deletion from db
                             utxoBatch.remove(txo, info.hashX, CompactTXO(info.txNum, txo.outN)); // enqueue deletion
@@ -4144,6 +4209,12 @@ BlockHeight Storage::undoLatestBlock(bool notifySubs)
                     assert(ctxo.txNum() >= txNum0); // all of the additions must have been in this block or newer
                     utxoBatch.remove(txo, hashx, ctxo); // may throw
                 }
+            }
+
+            // undo spent_by entries
+            for (const auto &key : undo.spentByKeys) {
+                GenericBatchDelete(batch, p->db.spent_by, key,
+                                   "Failed to delete spent_by entry during undo");
             }
 
             if (p->earliestUndoHeight >= undo.height)
@@ -5315,8 +5386,8 @@ namespace {
     }
 
     struct UndoInfoSerHeader {
-        static constexpr uint16_t defMagic = 0xf12cu, v1Ver = 0x1u, v2Ver = 0x2u, v3Ver = 0x3u;
-        static constexpr auto defVer = v3Ver;
+        static constexpr uint16_t defMagic = 0xf12cu, v1Ver = 0x1u, v2Ver = 0x2u, v3Ver = 0x3u, v4Ver = 0x4u;
+        static constexpr auto defVer = v4Ver;
         uint16_t magic = defMagic; ///< sanity check
         uint16_t ver = defVer; ///< sanity check
         uint32_t len = 0; ///< the length of the entire buffer, including this struct and all data to follow. A sanity check.
@@ -5445,12 +5516,20 @@ namespace {
             ret.append(VarInt(uint32_t(serinfo.size())).byteArray(false)); // append size as VarInt (our own internal compact int)
             ret.append(serinfo);
         }
+        // 8. .spentByKeys (v4)
+        {
+            const uint32_t nSpentByKeys = uint32_t(u.spentByKeys.size());
+            ret.append(SerializeScalarEphemeral(nSpentByKeys));
+            for (const auto &key : u.spentByKeys) {
+                ret.append(key);
+            }
+        }
         if (ret.length() < QByteArray::size_type(hdr.len)) [[unlikely]] {
             Warning() << "unexpected length when serializing an UndoInfo object: " << ret.length() << ". FIXME!";
             ret.clear();
             return ret;
         }
-        // 8. update length since serializing potential token data for each TXOInfo has variable size
+        // 9. update length since serializing potential token data for each TXOInfo has variable size
         hdr.len = uint32_t(ret.length());
         const uint32_t len_le = Util::hToLe32(hdr.len);
         std::memcpy(ret.data() + offset_of_len, &len_le, sizeof(len_le));
@@ -5476,7 +5555,8 @@ namespace {
         // 1. .header
         const UndoInfoSerHeader hdr = Deserialize<UndoInfoSerHeader>(ba, &myok);;
         if (!chkAssertion(myok && int(hdr.len) == ba.size() && hdr.magic == hdr.defMagic
-                          && ( (hdr.ver == hdr.v3Ver && hdr.isLenMinimallySane_V3())
+                          && ( (hdr.ver == hdr.v4Ver && hdr.isLenMinimallySane_V3())
+                               || (hdr.ver == hdr.v3Ver && hdr.isLenMinimallySane_V3())
                                || (hdr.ver == hdr.v2Ver && hdr.isLenSane_V2())
                                || (hdr.ver == hdr.v1Ver && hdr.isLenSane_V1()) ),
                           "Header sanity check fail"))
@@ -5565,6 +5645,20 @@ namespace {
             if (!chkAssertion(myok, "deser fail on TXOInfo object")) return ret;
             cur += txoinfo_size;
             ret.delUndos.emplace_back(std::move(txo), std::move(info));
+        }
+        // 8. .spentByKeys (v4+)
+        if (hdr.ver >= hdr.v4Ver && cur < end) {
+            if (!chkAssertion(cur + sizeof(uint32_t) <= end, "short read for nSpentByKeys")) return ret;
+            const uint32_t nSpentByKeys = DeserializeScalar<uint32_t>(ShallowTmp(cur, sizeof(uint32_t)), &myok);
+            if (!chkAssertion(myok, "deser fail on nSpentByKeys")) return ret;
+            cur += sizeof(uint32_t);
+            ret.spentByKeys.reserve(nSpentByKeys);
+            static constexpr size_t keySize = TXO::maxSize(); // 35 bytes
+            for (uint32_t i = 0; i < nSpentByKeys; ++i) {
+                if (!chkAssertion(cur + keySize <= end, "short read for spentByKey")) return ret;
+                ret.spentByKeys.emplace_back(cur, QByteArray::size_type(keySize));
+                cur += keySize;
+            }
         }
         if (!chkAssertion(cur == end, "cur != end")) return ret;
         setOk(true);

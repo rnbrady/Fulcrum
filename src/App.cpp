@@ -1504,6 +1504,15 @@ void App::parseArgs()
         });
     }
 
+    // conf: spent_by_index
+    if (conf.hasValue("spent_by_index")) {
+        bool ok{};
+        const bool val = conf.boolValue("spent_by_index", false, &ok);
+        if (!ok) throw BadArgs("spent_by_index: bad value. Specify a boolean value such as 0, 1, true, false, yes, no");
+        options->spentByIndex.enabled = val;
+        Util::AsyncOnObject(this, [val] { Log() << "config: spent_by_index = " << (val ? "true" : "false"); });
+    }
+
     // CLI: --rpa
     // conf: rpa
     if (const bool psetYes = parser.isSet("rpa"), psetNo = parser.isSet("no-rpa"); psetYes || psetNo || conf.hasValue("rpa")) {

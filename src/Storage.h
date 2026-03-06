@@ -385,6 +385,16 @@ public:
     /// the /debug HTTP endpoint.
     UTXOSetStats calcUTXOSetStats(const DumpProgressFunc & = {}, size_t progInterval = 100000) const;
 
+    // -- spent_by index
+    struct SpentByInfo {
+        TxHash spendingTxHash;
+        IONum vinIndex;
+    };
+    /// Thread-safe. Query the mempool and DB for who spent a given TXO. Returns nullopt if unspent or feature disabled.
+    std::optional<SpentByInfo> getSpentBy(const TXO &txo) const;
+    /// Thread-safe. Returns true if the spent_by index is enabled in config.
+    bool isSpentByIndexEnabled() const;
+
     /// Thread-safe. Returns true if RPA index is enabled, false otherwise. May return false before app is fully
     /// initted and if the requested RPA mode is "auto" and we haven't yet decided if on or off based on "Coin".
     bool isRpaEnabled() const;

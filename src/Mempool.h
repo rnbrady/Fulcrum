@@ -149,6 +149,10 @@ struct Mempool
     std::optional<Rpa::MempoolPrefixTable> optPrefixTable; ///< only has_value() if RPA is enabled. For mempool RPA queries.
     DSPs dsps;
 
+    /// Reverse index: TXO -> (spending txHash, vin index). Only populated when spentByEnabled is true.
+    bool spentByEnabled = false;
+    std::unordered_map<TXO, std::pair<TxHash, IONum>> spentByMap;
+
 
     // -- Add to mempool
 

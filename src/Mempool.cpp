@@ -33,8 +33,10 @@ void Mempool::clear() {
     hashXTxs.clear();
     dsps.clear(); // <-- this always frees capacity
     if (optPrefixTable) optPrefixTable->clear();
+    spentByMap.clear();
     txs.rehash(0); // this should free previous capacity
     hashXTxs.rehash(0);
+    spentByMap.rehash(0);
 }
 
 auto Mempool::calcCompactFeeHistogram(unsigned binSizeBytes) const -> FeeHistogramVec
@@ -238,6 +240,10 @@ auto Mempool::addNewTxs(ScriptHashesAffectedSet & scriptHashesAffected,
             assert(sh == pprevInfo->hashX);
             this->hashXTxs[sh].push_back(tx); // mark this hashX as having been "touched" because of this input (note we push dupes here out of order but sort and uniqueify at the end)
             scriptHashesAffected.insert(sh);
+
+            // spent_by reverse index
+            if (spentByEnabled)
+                this->spentByMap[prevTXO] = {tx->hash, inNum};
 
             // RPA handling (if enabled), and if input number is below 30
             if (inNum < Rpa::InputIndexLimit && optPrefixTable) {
@@ -460,6 +466,16 @@ auto Mempool::dropTxs(ScriptHashesAffectedSet & scriptHashesAffectedOut, TxHashS
         }
 
         ret.rpaRmCt += rmTxRpaAssociations(tx);
+
+        // clean up spent_by reverse index entries for this tx's inputs
+        if (!spentByMap.empty()) {
+            for (const auto & [sh, ioinfo] : tx->hashXs) {
+                for (const auto & [txo, _] : ioinfo.confirmedSpends)
+                    spentByMap.erase(txo);
+                for (const auto & [txo, _] : ioinfo.unconfirmedSpends)
+                    spentByMap.erase(txo);
+            }
+        }
 
         // unlink parent/child relationships
         tx->unlinkFromParentsAndChildren();
@@ -710,6 +726,16 @@ auto Mempool::confirmedInBlock(ScriptHashesAffectedSet & scriptHashesAffectedOut
             dspTxids.insert(txid);
         }
         ret.rpaRmCt += rmTxRpaAssociations(tx);
+
+        // clean up spent_by reverse index entries for confirmed tx's inputs
+        if (!spentByMap.empty()) {
+            for (const auto & [sh, ioinfo] : tx->hashXs) {
+                for (const auto & [txo, _] : ioinfo.confirmedSpends)
+                    spentByMap.erase(txo);
+                for (const auto & [txo, _] : ioinfo.unconfirmedSpends)
+                    spentByMap.erase(txo);
+            }
+        }
 
         // handle children
         for (const auto &[ctxid, cwtx] : it->second->children) {
