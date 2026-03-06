@@ -164,6 +164,7 @@ namespace {
     // Some database keys we use in the `Meta` table; if this grows large, move it elsewhere.
     static const bool falseMem = false, trueMem = true;
     static const rocksdb::Slice kMeta{"meta"}, kDirty{"dirty"}, kUtxoCount{"utxo_count"}, kRpaNeedsFullCheck{"rpa_needs_full_check"},
+                                kSpentBySyncedHeight{"spent_by_synced_height"},
                                 kTrue(reinterpret_cast<const char *>(&trueMem), sizeof(trueMem)),
                                 kFalse(reinterpret_cast<const char *>(&falseMem), sizeof(falseMem));
 
@@ -2585,6 +2586,52 @@ std::optional<Storage::SpentByInfo> Storage::getSpentBy(const TXO &txo) const
     return SpentByInfo{.spendingTxHash = *optHash, .vinIndex = ctxo.N()};
 }
 
+std::optional<int> Storage::getSpentBySyncedHeight() const
+{
+    static const QString errPrefix("Error reading spent_by_synced_height from meta db");
+    auto opt = GenericDBGet<uint32_t>(p->db, p->db.meta, kSpentBySyncedHeight, true, errPrefix, false, p->db.defReadOpts);
+    if (!opt) return std::nullopt;
+    return static_cast<int>(*opt);
+}
+
+void Storage::setSpentBySyncedHeight(BlockHeight height)
+{
+    static const QString errPrefix("Error writing spent_by_synced_height to meta db");
+    GenericDBPut(p->db, p->db.meta, kSpentBySyncedHeight, SerializeScalarEphemeral(height), errPrefix, p->db.defWriteOpts);
+}
+
+void Storage::addSpentByDataForBlock(BlockHeight height, const BlockHash &blockHash,
+                                     const std::vector<SpentByEntry> &entries)
+{
+    ExclusiveLockGuard g(p->blocksLock);
+
+    // Look up BlkInfo to get txNum0 for this block
+    static const QString blkInfoErr("Failed to read BlkInfo for spent_by backfill");
+    const auto blkInfo = GenericDBGetFailIfMissing<BlkInfo>(p->db, p->db.blkinfo,
+                                                            SerializeScalarEphemeral</*BigEndian=*/true>(uint32_t(height)),
+                                                            blkInfoErr, false, p->db.defReadOpts);
+    const TxNum txNum0 = blkInfo.txNum0;
+
+    rocksdb::WriteBatch batch;
+    static const QString spentByErr("Failed to write spent_by entry during backfill");
+
+    for (const auto &entry : entries) {
+        const TxNum spendingTxNum = txNum0 + entry.txIdxInBlock;
+        GenericBatchPut(batch, p->db.spent_by, entry.txoKey,
+                        CompactTXO(spendingTxNum, entry.vinIdx).toBytes(true, false),
+                        spentByErr);
+    }
+
+    // Update synced height in the same batch
+    static const QString syncHeightErr("Failed to write spent_by_synced_height during backfill");
+    GenericBatchPut(batch, p->db.meta, kSpentBySyncedHeight,
+                    SerializeScalarEphemeral(height), syncHeightErr);
+
+    auto s = p->db->Write(p->db.defWriteOpts, &batch);
+    if (!s.ok())
+        throw DatabaseError(QString("Batch write fail for spent_by backfill at height %1: %2").arg(height).arg(StatusString(s)));
+}
+
 bool Storage::isRpaEnabled() const
 {
     using ES = Options::Rpa::EnabledSpec;
@@ -3984,6 +4031,13 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
             }
 
             saveUtxoCt(batch);
+
+            // Update spent_by synced height in the same batch, if the feature is enabled
+            if (isSpentByIndexEnabled()) {
+                static const QString syncHeightErr("Failed to write spent_by_synced_height in addBlock");
+                GenericBatchPut(batch, p->db.meta, kSpentBySyncedHeight,
+                                SerializeScalarEphemeral(uint32_t(ppb->height)), syncHeightErr);
+            }
 
             // Wait for the txhash2txnum asyncPhase1 to finish before we proceed.
             if (fut.future.valid()) {

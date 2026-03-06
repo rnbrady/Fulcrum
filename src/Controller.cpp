@@ -62,6 +62,7 @@ void Controller::startup()
     /// DownloadBlocksTask completes, we have to do this. On Windows and MacOS this was not an issue, just on Linux.
     conns += connect(this, &Controller::putBlock, this, &Controller::on_putBlock);
     conns += connect(this, &Controller::putRpaIndex, this, &Controller::on_putRpaIndex);
+    conns += connect(this, &Controller::putSpentByIndex, this, &Controller::on_putSpentByIndex);
 
     stopFlag = false;
 
@@ -481,7 +482,7 @@ QString ChainInfo::toString() const
     return ret;
 }
 
-using VarDLTaskResult = std::variant<PreProcessedBlockPtr, Controller::RpaOnlyModeDataPtr>;
+using VarDLTaskResult = std::variant<PreProcessedBlockPtr, Controller::RpaOnlyModeDataPtr, Controller::SpentByOnlyModeDataPtr>;
 
 struct DownloadBlocksTask : CtlTask
 {
@@ -580,8 +581,9 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                     const auto header = rawblock.left(HEADER_SIZE); // we need a deep copy of this anyway so might as well take it now.
                     QByteArray chkHash;
                     if (bool sizeOk = header.length() == HEADER_SIZE; sizeOk && (chkHash = BTC::HashRev(header)) == hash) {
-                        PreProcessedBlockPtr maybe_ppb; // either this is filled
-                        Controller::RpaOnlyModeDataPtr maybe_rpaOnlyMode;  // or this is.. but not both!
+                        PreProcessedBlockPtr maybe_ppb; // one of these three is filled
+                        Controller::RpaOnlyModeDataPtr maybe_rpaOnlyMode;
+                        Controller::SpentByOnlyModeDataPtr maybe_spentByOnlyMode;
                         try {
                             const auto cblock = BTC::Deserialize<bitcoin::CBlock>(rawblock, 0, allowSegWit, allowMimble, allowCashTokens, allowMimble /* throw if junk at end if Litecoin (catch deser. bugs) */);
                             {
@@ -589,7 +591,8 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                                 std::visit(
                                     Overloaded{
                                         [&](PreProcessedBlockPtr & p) { maybe_ppb = std::move(p); },
-                                        [&](Controller::RpaOnlyModeDataPtr & r) { maybe_rpaOnlyMode = std::move(r); }
+                                        [&](Controller::RpaOnlyModeDataPtr & r) { maybe_rpaOnlyMode = std::move(r); },
+                                        [&](Controller::SpentByOnlyModeDataPtr & s) { maybe_spentByOnlyMode = std::move(s); }
                                     }, var);
                             }
                             if (allowMimble && Debug::isEnabled()) {
@@ -639,15 +642,18 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                             }
                             throw; // outer catch clause will handle printing the message
                         }
-                        assert(bool(maybe_ppb) + bool(maybe_rpaOnlyMode) == 1);
+                        assert(bool(maybe_ppb) + bool(maybe_rpaOnlyMode) + bool(maybe_spentByOnlyMode) == 1);
 
                         // Grab some stats
                         const size_t numTxns = maybe_ppb ? maybe_ppb->txInfos.size()
-                                                         : maybe_rpaOnlyMode->nTx,
+                                                         : maybe_rpaOnlyMode ? maybe_rpaOnlyMode->nTx
+                                                         : maybe_spentByOnlyMode->nTx,
                                      numIns  = maybe_ppb ? maybe_ppb->inputs.size()
-                                                         : maybe_rpaOnlyMode->nIns,
+                                                         : maybe_rpaOnlyMode ? maybe_rpaOnlyMode->nIns
+                                                         : maybe_spentByOnlyMode->nIns,
                                      numOuts = maybe_ppb ? maybe_ppb->outputs.size()
-                                                         : maybe_rpaOnlyMode->nOuts;
+                                                         : maybe_rpaOnlyMode ? maybe_rpaOnlyMode->nOuts
+                                                         : maybe_spentByOnlyMode->nOuts;
 
                         if (TRACE) Trace() << "block " << bnum << " size: " << rawblock.size() << " nTx: " << numTxns;
 
@@ -673,9 +679,12 @@ void DownloadBlocksTask::do_get(unsigned int bnum)
                         if (maybe_ppb) {
                             // send the block off to the Controller thread for further processing and for save to db
                             emit ctl->putBlock(this, maybe_ppb);
-                        } else {
+                        } else if (maybe_rpaOnlyMode) {
                             // RPA-only indexing mode, send the serialized RPA prefix table data to the Controller thread
                             emit ctl->putRpaIndex(this, maybe_rpaOnlyMode);
+                        } else {
+                            // SpentBy-only indexing mode
+                            emit ctl->putSpentByIndex(this, maybe_spentByOnlyMode);
                         }
 
                         if (goodCt >= expectedCt) {
@@ -775,6 +784,42 @@ VarDLTaskResult DownloadBlocksTask_SynchRpa::process_block_guts(unsigned bnum, c
     return ret;
 }
 
+// Leverages the DownloadBlocksTask to synch the spent_by index from historical blocks.
+struct DownloadBlocksTask_SynchSpentBy : DownloadBlocksTask
+{
+    using DownloadBlocksTask::DownloadBlocksTask;
+protected:
+    VarDLTaskResult process_block_guts(unsigned bnum, const BlockHash &bhash, const QByteArray &rawblock, const bitcoin::CBlock &cblock) override final;
+};
+
+VarDLTaskResult DownloadBlocksTask_SynchSpentBy::process_block_guts(unsigned bnum, const BlockHash &bhash,
+                                                                     const QByteArray &rawblock,
+                                                                     const bitcoin::CBlock &cblock)
+{
+    auto ret = std::make_shared<Controller::SpentByOnlyModeData>();
+    ret->height = bnum;
+    ret->hash = bhash;
+    ret->rawBlockSizeBytes = rawblock.size();
+    const auto vtxSize = ret->nTx = cblock.vtx.size();
+    for (size_t txIdx = 1 /* skip coinbase txn */; txIdx < vtxSize; ++txIdx) {
+        const auto & tx = *cblock.vtx[txIdx];
+        const size_t numIns = tx.vin.size();
+        ret->nIns += numIns;
+        ret->nOuts += tx.vout.size();
+        for (size_t inputNum = 0; inputNum < numIns; ++inputNum) {
+            const auto & inp = tx.vin[inputNum];
+            // Construct TXO key from prevout hash and index
+            const TXO txo{.txHash = BTC::Hash2ByteArrayRev(inp.prevout.GetTxId()), .outN = IONum(inp.prevout.GetN())};
+            ret->entries.push_back(Storage::SpentByEntry{
+                .txoKey = txo.toBytes(true),
+                .txIdxInBlock = uint32_t(txIdx),
+                .vinIdx = IONum(inputNum),
+            });
+        }
+    }
+    return ret;
+}
+
 /// takes locks, prints to Log() every 30 seconds if there were changes
 void Controller::printMempoolStatusToLog() const
 {
@@ -818,6 +863,7 @@ struct Controller::StateMachine
         Begin=0, WaitingForChainInfo,
         GetBlocks, DownloadingBlocks, FinishedDL, // regular full synch forward, PreProcessedBlockPtr instances created in dlResults table
         DownloadingBlocks_RPA, FinishedDL_RPA, // RPA-index-only synch, RpaOnlyModeDataPtr instances created in dlResults table
+        DownloadingBlocks_SpentBy, FinishedDL_SpentBy, // spent_by-index-only synch
         End, Failure, BitcoinDIsInHeaderDL,
         Retry, RetryInIBD,
         SynchMempool, SynchingMempool, SynchMempoolFinished,
@@ -845,6 +891,7 @@ struct Controller::StateMachine
         static constexpr const char *stateStrings[] = { "Begin", "WaitingForChainInfo",
                                                         "GetBlocks", "DownloadingBlocks", "FinishedDL",
                                                         "DownloadingBlocks_RPA", "FinishedDL_RPA",
+                                                        "DownloadingBlocks_SpentBy", "FinishedDL_SpentBy",
                                                         "End", "Failure", "BitcoinDIsInHeaderDL", "Retry", "RetryInIBD",
                                                         "SynchMempool", "SynchingMempool", "SynchMempoolFinished",
                                                         "Unknown" /* this should always be last */ };
@@ -913,16 +960,21 @@ void Controller::rmTask(CtlTask *t)
 
 bool Controller::isTaskDeleted(CtlTask *t) const { return tasks.count(t) == 0; }
 
-CtlTask * Controller::add_DLBlocksTask(unsigned int from, unsigned int to, size_t nTasks, bool isRpaOnlyMode)
+CtlTask * Controller::add_DLBlocksTask(unsigned int from, unsigned int to, size_t nTasks, DLMode mode)
 {
     const int rpaStartHeight = storage->getConfiguredRpaStartHeight(); // -1 here means "rpa disabled"
     DownloadBlocksTask *t = [&]() -> DownloadBlocksTask * {
-        if (isRpaOnlyMode)
+        switch (mode) {
+        case DLMode::RpaOnly:
             return newTask<DownloadBlocksTask_SynchRpa>(false, unsigned(from), unsigned(to), unsigned(nTasks),
                                                         options->bdNClients, rpaStartHeight, this);
-        else
+        case DLMode::SpentByOnly:
+            return newTask<DownloadBlocksTask_SynchSpentBy>(false, unsigned(from), unsigned(to), unsigned(nTasks),
+                                                             options->bdNClients, rpaStartHeight, this);
+        default:
             return newTask<DownloadBlocksTask>(false, unsigned(from), unsigned(to), unsigned(nTasks),
                                                options->bdNClients, rpaStartHeight, this);
+        }
     }();
     // notify BitcoinDMgr that we are in a block download when the first task starts
     connect(t, &CtlTask::started, this, [this]{
@@ -1025,7 +1077,7 @@ bool Controller::checkRpaIndexNeedsSync(int tipHeight)
         sm->endHeight = to;
         auto errct = std::make_shared<int>(0); // so that all the error callbacks below to share same state..
         for (size_t i = 0; i < nTasks; ++i) {
-            CtlTask *t = add_DLBlocksTask(from + i, to, nTasks, true);
+            CtlTask *t = add_DLBlocksTask(from + i, to, nTasks, DLMode::RpaOnly);
             // In case DL fails, we need to flag DB as needing a full check, and also retry
             connect(t, &CtlTask::errored, this, [this, errct] {
                 if ((*errct)++) return; // guard to ensure we do this only once if any tasks fail
@@ -1065,6 +1117,48 @@ bool Controller::checkRpaIndexNeedsSync(int tipHeight)
     skipRpaSanityCheck = true;
 
     return false;
+}
+
+bool Controller::checkSpentByIndexNeedsSync(int tipHeight)
+{
+    if (!sm) [[unlikely]] { Warning() << __func__ << " called in unexpected context. FIXME!"; return false; }
+    if (skipSpentBySanityCheck || tipHeight < 0)
+        return false;
+
+    if (!storage->isSpentByIndexEnabled()) {
+        skipSpentBySanityCheck = true;
+        return false;
+    }
+
+    const auto optSyncedHeight = storage->getSpentBySyncedHeight();
+    const int syncedHeight = optSyncedHeight.value_or(-1);
+
+    if (syncedHeight >= tipHeight) {
+        skipSpentBySanityCheck = true;
+        return false;
+    }
+
+    // Need to backfill from syncedHeight+1 to tipHeight
+    const BlockHeight from = BlockHeight(syncedHeight + 1);
+    const BlockHeight to = BlockHeight(tipHeight);
+
+    Log() << "spent_by index is behind (synced to " << syncedHeight << ", tip is " << tipHeight
+          << "), backfilling blocks " << from << " -> " << to << " ...";
+
+    const size_t num = size_t{to - from} + 1u;
+    if (to < from || num == 0u) throw std::runtime_error("Cannot download <= 0 blocks! FIXME!"); // paranoia
+    const size_t nTasks = qMin(num, sm->DL_CONCURRENCY);
+    sm->lastProgTs = Util::getTimeSecs();
+    sm->dlResultsHtNext = sm->startheight = from;
+    sm->endHeight = to;
+    for (size_t i = 0; i < nTasks; ++i) {
+        add_DLBlocksTask(from + i, to, nTasks, DLMode::SpentByOnly);
+    }
+    sm->state = StateMachine::State::DownloadingBlocks_SpentBy;
+    emit synchronizing();
+    AGAIN();
+
+    return true;
 }
 
 void Controller::process(bool beSilentIfUpToDate)
@@ -1160,8 +1254,12 @@ void Controller::process(bool beSilentIfUpToDate)
                             // already and advanced the SM state, return early.
                             return;
                         }
-                        // bitcoind is not in IBD, and we don't need to synch RPA, so -- proceed to next phase of
-                        // emitting signals, synching mempool, turning on the network, etc.
+                        if (checkSpentByIndexNeedsSync(tip)) {
+                            // spent_by index needs backfill. Download set up, SM advanced. Return early.
+                            return;
+                        }
+                        // bitcoind is not in IBD, and we don't need to synch RPA or spent_by, so -- proceed to next
+                        // phase of emitting signals, synching mempool, turning on the network, etc.
                         if (!beSilentIfUpToDate) {
                             storage->updateMerkleCache(unsigned(tip));
                             Log() << "Block height " << tip << ", up-to-date";
@@ -1189,6 +1287,10 @@ void Controller::process(bool beSilentIfUpToDate)
                 if (checkRpaIndexNeedsSync(tip)) {
                     // RPA index needs to download some old data from past blocks. It set up the download
                     // already and advanced the SM state, return early.
+                    return;
+                }
+                if (checkSpentByIndexNeedsSync(tip)) {
+                    // spent_by index needs backfill. Download set up, SM advanced. Return early.
                     return;
                 }
                 Log() << "Block height " << sm->ht << ", downloading new blocks ...";
@@ -1230,18 +1332,26 @@ void Controller::process(bool beSilentIfUpToDate)
         sm->dlResultsHtNext = sm->startheight = unsigned(base);
         sm->endHeight = unsigned(sm->ht);
         for (size_t i = 0; i < nTasks; ++i) {
-            add_DLBlocksTask(unsigned(base + i), unsigned(sm->ht), nTasks, false);
+            add_DLBlocksTask(unsigned(base + i), unsigned(sm->ht), nTasks, DLMode::Normal);
         }
         sm->state = State::DownloadingBlocks; // advance state now. we will be called back by download task in on_putBlock()
-    } else if (sm->state == State::DownloadingBlocks || sm->state == State::DownloadingBlocks_RPA) {
+    } else if (sm->state == State::DownloadingBlocks || sm->state == State::DownloadingBlocks_RPA
+               || sm->state == State::DownloadingBlocks_SpentBy) {
         process_DownloadingBlocks();
-    } else if (sm->state == State::FinishedDL || sm->state == State::FinishedDL_RPA) {
+    } else if (sm->state == State::FinishedDL || sm->state == State::FinishedDL_RPA
+               || sm->state == State::FinishedDL_SpentBy) {
         size_t N = sm->endHeight - sm->startheight + 1;
         if (sm->state == State::FinishedDL_RPA) {
             const auto & [dataSize, dataUnit] = Util::ScaleBytes(sm->nBytes, "bytes");
             Log() << "Synched RPA index for " << N << " existing " << Util::Pluralize("block", N)
                   << ", " << QString::number(dataSize, 'f', 1) << " " << dataUnit << " downloaded"
                   << ", hashed " << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << " in " << sm->nTx << " "
+                  << Util::Pluralize("tx", sm->nTx) << ", added to DB ok.";
+        } else if (sm->state == State::FinishedDL_SpentBy) {
+            const auto & [dataSize, dataUnit] = Util::ScaleBytes(sm->nBytes, "bytes");
+            Log() << "Synched spent_by index for " << N << " existing " << Util::Pluralize("block", N)
+                  << ", " << QString::number(dataSize, 'f', 1) << " " << dataUnit << " downloaded"
+                  << ", indexed " << sm->nIns << " " << Util::Pluralize("input", sm->nIns) << " in " << sm->nTx << " "
                   << Util::Pluralize("tx", sm->nTx) << ", added to DB ok.";
         } else {
             Log() << "Processed " << N << " new " << Util::Pluralize("block", N) << " with " << sm->nTx << " " << Util::Pluralize("tx", sm->nTx)
@@ -1463,6 +1573,12 @@ void Controller::on_putRpaIndex(CtlTask *task, Controller::RpaOnlyModeDataPtr p)
     on_putCommon(task, p, StateMachine::State::DownloadingBlocks_RPA, QStringLiteral("DownloadingBlocks_RPA"));
 }
 
+// runs in our thread as the slot for putSpentByIndex
+void Controller::on_putSpentByIndex(CtlTask *task, Controller::SpentByOnlyModeDataPtr p)
+{
+    on_putCommon(task, p, StateMachine::State::DownloadingBlocks_SpentBy, QStringLiteral("DownloadingBlocks_SpentBy"));
+}
+
 
 void Controller::process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts,
                                        size_t nSH, size_t rawBlockSizeBytes, const bool showRateBytes,
@@ -1522,7 +1638,8 @@ void Controller::process_DownloadingBlocks()
 {
     unsigned ct [[maybe_unused]] = 0;
 
-    bool isRpa = false;
+    enum class ResultType { Normal, Rpa, SpentBy };
+    ResultType resultType = ResultType::Normal;
 
     for (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end() && !stopFlag; it = sm->dlResults.find(sm->dlResultsHtNext)) {
         auto varDlResult = std::move(it->second);
@@ -1542,9 +1659,9 @@ void Controller::process_DownloadingBlocks()
                                       ppb->outputs.size(), ppb->hashXAggregated.size(), ppb->sizeBytes, false);
                 return true;
             },
-            [this, &isRpa](const RpaOnlyModeDataPtr &romd){
+            [this, &resultType](const RpaOnlyModeDataPtr &romd){
                 assert(romd->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
-                isRpa = true;
+                resultType = ResultType::Rpa;
                 try {
                     storage->addRpaDataForHeight(romd->height, romd->hash, romd->serializedPrefixTable);
                 } catch (const std::exception &e) {
@@ -1557,12 +1674,31 @@ void Controller::process_DownloadingBlocks()
                                       0u, 0u, romd->rawBlockSizeBytes, true, pctOverride);
                 return true;
             },
+            [this, &resultType](const SpentByOnlyModeDataPtr &sbomd){
+                assert(sbomd->height+1u == sm->dlResultsHtNext); // paranoia -- should never happen
+                resultType = ResultType::SpentBy;
+                try {
+                    storage->addSpentByDataForBlock(sbomd->height, sbomd->hash, sbomd->entries);
+                } catch (const std::exception &e) {
+                    Fatal() << "Caught exception after call to addSpentByDataForBlock: " << e.what();
+                    return false;
+                }
+                const double pctOverride = std::min(100.0, ((sbomd->height - sm->startheight + 1u) * 1e2)
+                                                           / std::max(1u, (sm->endHeight - sm->startheight + 1u)));
+                process_PrintProgress(QStringLiteral("SpentBy indexed"), sbomd->height, sbomd->nTx, sbomd->nIns,
+                                      0u, 0u, sbomd->rawBlockSizeBytes, true, pctOverride);
+                return true;
+            },
         }, varDlResult);
         if (!ok) return;
         ++ct;
 
         if (sm->dlResultsHtNext > sm->endHeight) {
-            sm->state = !isRpa ? StateMachine::State::FinishedDL : StateMachine::State::FinishedDL_RPA;
+            switch (resultType) {
+            case ResultType::Rpa:      sm->state = StateMachine::State::FinishedDL_RPA; break;
+            case ResultType::SpentBy:  sm->state = StateMachine::State::FinishedDL_SpentBy; break;
+            default:                   sm->state = StateMachine::State::FinishedDL; break;
+            }
             AGAIN();
             return;
         }
@@ -1741,6 +1877,11 @@ auto Controller::stats() const -> Stats
                         backlogBytes += romd->rawBlockSizeBytes;;
                         backlogTxs += romd->nTx;
                         backlogInMemoryBytes += romd->serializedPrefixTable.size() + sizeof(*romd);
+                    },
+                    [&](const SpentByOnlyModeDataPtr &sbomd) {
+                        backlogBytes += sbomd->rawBlockSizeBytes;
+                        backlogTxs += sbomd->nTx;
+                        backlogInMemoryBytes += sbomd->entries.size() * sizeof(Storage::SpentByEntry) + sizeof(*sbomd);
                     }
                 }, varResult);
             }

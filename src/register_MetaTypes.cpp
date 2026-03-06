@@ -47,6 +47,8 @@ void App::register_MetaTypes()
         qRegisterMetaType<PreProcessedBlockPtr>("PreProcessedBlockPtr");
         // Used by the Controller::putRpaIndex signal
         qRegisterMetaType<Controller::RpaOnlyModeDataPtr>("Controller::RpaOnlyModeDataPtr");
+        // Used by the Controller::putSpentByIndex signal
+        qRegisterMetaType<Controller::SpentByOnlyModeDataPtr>("Controller::SpentByOnlyModeDataPtr");
 
         qRegisterMetaType<QHostAddress>("QHostAddress");
 

@@ -395,6 +395,22 @@ public:
     /// Thread-safe. Returns true if the spent_by index is enabled in config.
     bool isSpentByIndexEnabled() const;
 
+    /// Thread-safe. Returns the last block height for which spent_by is fully synced, or nullopt if never synced.
+    std::optional<int> getSpentBySyncedHeight() const;
+    /// Thread-safe. Sets the spent_by synced height in the meta CF.
+    void setSpentBySyncedHeight(BlockHeight height);
+
+    /// Entry type for addSpentByDataForBlock
+    struct SpentByEntry {
+        QByteArray txoKey; ///< TXO bytes (35B wide)
+        uint32_t txIdxInBlock; ///< position of the spending tx within the block
+        IONum vinIdx; ///< input index within the spending tx
+    };
+
+    /// Called by Controller during spent_by backfill. Thread-safe (takes blocksLock).
+    void addSpentByDataForBlock(BlockHeight height, const BlockHash &blockHash,
+                                const std::vector<SpentByEntry> &entries);
+
     /// Thread-safe. Returns true if RPA index is enabled, false otherwise. May return false before app is fully
     /// initted and if the requested RPA mode is "auto" and we haven't yet decided if on or off based on "Coin".
     bool isRpaEnabled() const;
