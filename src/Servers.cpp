@@ -467,7 +467,7 @@ detail::PerIPDataHolder_Temp::PerIPDataHolder_Temp(std::shared_ptr<Client::PerIP
 }
 detail::PerIPDataHolder_Temp::~PerIPDataHolder_Temp() { if (perIPData) --perIPData->nClients; }
 /*static*/
-std::shared_ptr<Client::PerIPData> detail::PerIPDataHolder_Temp::take(QTcpSocket *s)
+std::shared_ptr<Client::PerIPData> detail::PerIPDataHolder_Temp::take(QTcpSocket *s, bool *wasOverLimit)
 {
     std::shared_ptr<Client::PerIPData> ret;
     /* We use a recursive search for the PerIPData because in the WebSocket::Wrapper case, it may live in
@@ -476,6 +476,7 @@ std::shared_ptr<Client::PerIPData> detail::PerIPDataHolder_Temp::take(QTcpSocket
     if (holder) {
         // transfer ownership.
         ret.swap(holder->perIPData);
+        if (wasOverLimit) *wasOverLimit = holder->overLimit;
         holder->deleteLater();
     }
     return ret;
@@ -491,18 +492,25 @@ bool ServerBase::attachPerIPDataAndCheckLimits(QTcpSocket *socket)
         // check connection limit immediately
         if (const auto & perIPData = holder->perIPData;
                 maxPerIP > 0 && !perIPData->isWhitelisted() && perIPData->nClients > maxPerIP) {
-            // limit reached -- reject connection here
-            if (const qint64 now = Util::getTime(), last = perIPData->lastConnectionLimitReachedWarning.load();
-                    !last || (now - last)/1e3 >= ServerMisc::kMaxClientsPerIPWarningRateLimitSecs) {
-                // Rate-limit the spam of this log message to once every 5 seconds, per IP.  We must do this rate-
-                // limiting of the log message because some port scanners (or abusers) ended up filling our logs with
-                // this message. (Note there is a potential race here in that 2 threads may enter here at once and
-                // update this timestamp simultaneously. This is acceptable for this code here which doesn't need to be
-                // 100% precise, just "good enough" to rate limit log messages most of the time).
-                perIPData->lastConnectionLimitReachedWarning.store(now);
-                Log() << "Connection limit (" << maxPerIP << ") exceeded for " << addr.toString() << ", connection refused";
+            const auto nClients = perIPData->nClients.load();
+            if (nClients > 2 * maxPerIP) {
+                // Hard limit (2x): abort immediately to prevent resource exhaustion from abusive clients
+                if (const qint64 now = Util::getTime(), last = perIPData->lastConnectionLimitReachedWarning.load();
+                        !last || (now - last)/1e3 >= ServerMisc::kMaxClientsPerIPWarningRateLimitSecs) {
+                    perIPData->lastConnectionLimitReachedWarning.store(now);
+                    Log() << "Connection hard limit (2x " << maxPerIP << ") exceeded for " << addr.toString() << ", connection aborted";
+                }
+                ok = false;
+            } else {
+                // Soft limit (1x-2x): accept the connection briefly so we can send an error message, then close
+                if (const qint64 now = Util::getTime(), last = perIPData->lastConnectionLimitReachedWarning.load();
+                        !last || (now - last)/1e3 >= ServerMisc::kMaxClientsPerIPWarningRateLimitSecs) {
+                    perIPData->lastConnectionLimitReachedWarning.store(now);
+                    Log() << "Connection limit (" << maxPerIP << ") exceeded for " << addr.toString() << ", sending error and disconnecting";
+                }
+                holder->overLimit = true;
+                // ok remains true so the connection proceeds to newClient() where the error is sent
             }
-            ok = false;
         }
     } else {
         // May happen rarely -- the low-level socket descriptor was "disconnected" already before we could even
@@ -591,7 +599,8 @@ ServerBase::newClient(QTcpSocket *sock)
     auto ret = clientsById[clientId] = new Client(&rpcMethods(), clientId, sock, *options);
     const auto addr = ret->peerAddress();
 
-    ret->perIPData = detail::PerIPDataHolder_Temp::take(sock); // take ownership of the PerIPData ref, implicitly delete the temp holder attached to the socket
+    bool wasOverLimit = false;
+    ret->perIPData = detail::PerIPDataHolder_Temp::take(sock, &wasOverLimit); // take ownership of the PerIPData ref, implicitly delete the temp holder attached to the socket
     if (!ret->perIPData) [[unlikely]] {
         // This branch should never happen.  But we left it in for defensive programming.
         Error() << "INTERNAL ERROR: Tcp Socket " << sock->peerAddress().toString() << ":" << sock->peerPort() << " had no PerIPData! FIXME!";
@@ -643,6 +652,15 @@ ServerBase::newClient(QTcpSocket *sock)
     // kick the client if it exceeds its connection limit.
     emit clientConnected(clientId, addr);
 
+    if (wasOverLimit) [[unlikely]] {
+        // Connection exceeded the per-IP limit but was accepted to send a graceful error.
+        // Send the error and schedule a disconnect.
+        const auto maxPerIP = options->maxClientsPerIP;
+        emit ret->sendError(true, RPC::Code_App_LimitExceeded,
+                            QString("Connection limit exceeded (%1 per IP). Please close or re-use existing connections.").arg(maxPerIP),
+                            RPC::BatchId{});
+    }
+
     return ret;
 }
 
@@ -672,6 +690,19 @@ void ServerBase::killClientsByAddress(const QHostAddress &address)
     }
     if (const size_t ct = clientsMatched.size())
         DebugM("Killed ", ct, Util::Pluralize(" client", ct), " matching address: ", address.toString());
+}
+void ServerBase::killClientsByAddress(const QHostAddress &address, const QString &reason)
+{
+    std::vector<Client *> clientsMatched;
+    for (auto it = clientsById.begin(); it != clientsById.end(); ++it) {
+        if (auto client = it.value(); client->peerAddress() == address)
+            clientsMatched.push_back(client);
+    }
+    for (auto * client : clientsMatched) {
+        emit client->sendError(true, RPC::Code_App_LimitExceeded, reason, RPC::BatchId{});
+    }
+    if (const size_t ct = clientsMatched.size())
+        DebugM("Killed ", ct, Util::Pluralize(" client", ct), " matching address: ", address.toString(), " (reason: ", reason, ")");
 }
 // public slot
 void ServerBase::applyMaxBufferToAllClients(int newMax)
@@ -738,7 +769,7 @@ void ServerBase::onPeerError(IdMixin::Id clientId, const QString &what)
     if (Client *c = getClient(clientId)) {
         if (const auto diff = qlonglong(++c->info.errCt) - qlonglong(c->info.nRequestsRcv); diff >= kMaxErrorCount) {
             Warning() << "Excessive errors (" << diff << ") for: " << c->prettyName() << ", disconnecting";
-            killClient(c);
+            emit c->sendError(true, RPC::Code_App_ExcessiveFlood, "Too many errors, disconnecting", RPC::BatchId{});
             return;
         }
     }
@@ -1630,15 +1661,20 @@ void Server::rpc_blockchain_address_get_balance(Client *c, const RPC::BatchId ba
 
 QVariantMap ServerBase::getBalanceCommon(const HashX &sh, Storage::TokenFilterOption tokenFilter)
 {
-    const auto [amt, uamt] = storage->getBalance(sh, tokenFilter);
-    /* Note: ElectrumX protocol docs are incorrect. They claim a string in coin units is returned here.
-     * It is not. Instead a number in satoshis is returned!
-     * Incorrect docs: https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-get-balance */
-    QVariantMap resp{
-        { "confirmed" , qlonglong(amt / amt.satoshi()) },
-        { "unconfirmed" , qlonglong(uamt / uamt.satoshi()) },
-    };
-    return resp;
+    try {
+        const auto [amt, uamt] = storage->getBalance(sh, tokenFilter);
+        /* Note: ElectrumX protocol docs are incorrect. They claim a string in coin units is returned here.
+         * It is not. Instead a number in satoshis is returned!
+         * Incorrect docs: https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-get-balance */
+        QVariantMap resp{
+            { "confirmed" , qlonglong(amt / amt.satoshi()) },
+            { "unconfirmed" , qlonglong(uamt / uamt.satoshi()) },
+        };
+        return resp;
+    } catch (const HistoryTooLarge &e) {
+        Warning(Log::Magenta) << __func__ << ": " << e.what();
+        throw RPCError(QString("History too large (limit: %1)").arg(options->maxHistory), RPC::Code_App_LimitExceeded);
+    }
 }
 
 void Server::impl_get_balance(Client *c, const RPC::BatchId batchId, const RPC::Message &m, const HashX &sh,
@@ -1682,21 +1718,26 @@ void Server::impl_get_first_use(Client *c, const RPC::BatchId batchId, const RPC
 /// QVariantMap suitable for placing into the resulting response.
 QVariantList ServerBase::getHistoryCommon(const HashX &sh, bool mempoolOnly, const GetHistory_FromToBH &fromTo)
 {
-    QVariantList resp;
-    const bool includeConfirmed = !mempoolOnly;
-    const bool includeMempool = mempoolOnly || !fromTo.second.has_value();
-    // the `items` result is already sorted
-    const auto items = storage->getHistory(sh, includeConfirmed, includeMempool, fromTo.first, fromTo.second);
-    for (const auto & item : items) {
-        QVariantMap m{
-            { "tx_hash" , Util::ToHexFast(item.hash) },
-            { "height", int(item.height) },
-        };
-        if (item.fee.has_value())
-            m["fee"] = qlonglong(*item.fee / bitcoin::Amount::satoshi());
-        resp.push_back(m);
+    try {
+        QVariantList resp;
+        const bool includeConfirmed = !mempoolOnly;
+        const bool includeMempool = mempoolOnly || !fromTo.second.has_value();
+        // the `items` result is already sorted
+        const auto items = storage->getHistory(sh, includeConfirmed, includeMempool, fromTo.first, fromTo.second);
+        for (const auto & item : items) {
+            QVariantMap m{
+                { "tx_hash" , Util::ToHexFast(item.hash) },
+                { "height", int(item.height) },
+            };
+            if (item.fee.has_value())
+                m["fee"] = qlonglong(*item.fee / bitcoin::Amount::satoshi());
+            resp.push_back(m);
+        }
+        return resp;
+    } catch (const HistoryTooLarge &e) {
+        Warning(Log::Magenta) << __func__ << ": " << e.what();
+        throw RPCError(QString("History too large (limit: %1)").arg(options->maxHistory), RPC::Code_App_LimitExceeded);
     }
-    return resp;
 }
 
 auto Server::parseFromToBlockHeightCommon(const RPC::Message &m) const -> GetHistory_FromToBH
@@ -1789,12 +1830,17 @@ QVariantMap ServerBase::unspentItemToVariantMap(const Storage::UnspentItem & ite
 }
 QVariantList  ServerBase::listUnspentCommon(const HashX &sh, Storage::TokenFilterOption tokenFilter)
 {
-    QVariantList resp;
-    const auto items = storage->listUnspent(sh, tokenFilter); // these are already sorted
-    resp.reserve(items.size());
-    for (const auto & item : items)
-        resp.push_back(unspentItemToVariantMap(item));
-    return resp;
+    try {
+        QVariantList resp;
+        const auto items = storage->listUnspent(sh, tokenFilter); // these are already sorted
+        resp.reserve(items.size());
+        for (const auto & item : items)
+            resp.push_back(unspentItemToVariantMap(item));
+        return resp;
+    } catch (const HistoryTooLarge &e) {
+        Warning(Log::Magenta) << __func__ << ": " << e.what();
+        throw RPCError(QString("History too large (limit: %1)").arg(options->maxHistory), RPC::Code_App_LimitExceeded);
+    }
 }
 void Server::impl_listunspent(Client *c, const RPC::BatchId batchId, const RPC::Message &m, const HashX &sh,
                               const Storage::TokenFilterOption tokenFilter)

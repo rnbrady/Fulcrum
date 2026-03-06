@@ -203,9 +203,10 @@ public slots:
     /// Must be called from this object's thread.
     void killClient(IdMixin::Id id);
 
-    /// Kick/Ban support -- kill clients matching a paricular remote address (this isn't called by anything yet but
-    /// is in place for later when we add per-IP bans and per-IP kicking). Must be called from this object's thread.
+    /// Kick/Ban support -- kill clients matching a particular remote address. Must be called from this object's thread.
     void killClientsByAddress(const QHostAddress &);
+    /// Overload that sends an error notification with the given reason before disconnecting each matched client.
+    void killClientsByAddress(const QHostAddress &, const QString &reason);
 
     /// Updates the internal peer list we cache. This is called as a result of PeerMgr::updated() being emitted which
     /// the SrvMgr automatically connects us to.
@@ -734,6 +735,7 @@ class PerIPDataHolder_Temp : public QObject
     Q_OBJECT
 public:
     std::shared_ptr<Client::PerIPData> perIPData;
+    bool overLimit = false; ///< set when connection exceeded per-IP limit but was accepted for a graceful error reply
     static constexpr auto kName = "__PerIPDataHolder_Temp";
     PerIPDataHolder_Temp(std::shared_ptr<Client::PerIPData> && ref, QTcpSocket *socket);
     ~PerIPDataHolder_Temp() override;
@@ -744,6 +746,7 @@ public:
     /// May return an invalid shared_ptr if no child holder object could be found.
     /// Note: In the interests of defensive programming, check the return value to make sure a valid PerIPData was
     /// found.
-    static std::shared_ptr<Client::PerIPData> take(QTcpSocket *s);
+    /// @param wasOverLimit if non-null, receives the overLimit flag from the holder
+    static std::shared_ptr<Client::PerIPData> take(QTcpSocket *s, bool *wasOverLimit = nullptr);
 };
 } // namespace detail

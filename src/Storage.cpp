@@ -1,3 +1,4 @@
+
 //
 // Fulcrum - A fast & nimble SPV Server for Bitcoin Cash
 // Copyright (C) 2019-2026 Calin A. Culianu <calin.culianu@gmail.com>
@@ -4462,45 +4463,41 @@ auto Storage::getHistory(const HashX & hashX, bool conf, bool unconf, BlockHeigh
         return ret;
     auto IncrementCtrAndThrowIfExceedsMaxHistory = GetMaxHistoryCtrFunc("History", QString("scripthash %1").arg(QString(hashX.toHex())),
                                                                         options->maxHistory);
-    try {
-        SharedLockGuard g(p->blocksLock);  // makes sure history doesn't mutate from underneath our feet
-        if (conf) {
-            static const QString err("Error retrieving history for a script hash");
-            auto nums_opt = GenericDBGet<TxNumVec>(p->db, p->db.shist, hashX, true, err, false, p->db.defReadOpts);
-            if (nums_opt.has_value()) {
-                const auto & nums = *nums_opt;
-                IncrementCtrAndThrowIfExceedsMaxHistory(nums.size());
-                ret.reserve(nums.size());
-                // TODO: The below could use some optimization.  A batched version of both hashForTxNum and
-                // heightForTxNum are low-hanging fruit for optimization.  Each call to the below takes a shared lock
-                // then releases it, for each item.  I imagine batched versions would have significantly less overhead
-                // per item, which could add up to huge performance savings on large histories.  This is a very
-                // low hanging fruit for optimization -- thus I am leaving this comment here so I can remember to come
-                // back and optmize the below.  /TODO
-                for (auto num : nums) {
-                    const BlockHeight height = heightForTxNum(num).value(); // may throw, same deal
+    SharedLockGuard g(p->blocksLock);  // makes sure history doesn't mutate from underneath our feet
+    if (conf) {
+        static const QString err("Error retrieving history for a script hash");
+        auto nums_opt = GenericDBGet<TxNumVec>(p->db, p->db.shist, hashX, true, err, false, p->db.defReadOpts);
+        if (nums_opt.has_value()) {
+            const auto & nums = *nums_opt;
+            IncrementCtrAndThrowIfExceedsMaxHistory(nums.size());
+            ret.reserve(nums.size());
+            // TODO: The below could use some optimization.  A batched version of both hashForTxNum and
+            // heightForTxNum are low-hanging fruit for optimization.  Each call to the below takes a shared lock
+            // then releases it, for each item.  I imagine batched versions would have significantly less overhead
+            // per item, which could add up to huge performance savings on large histories.  This is a very
+            // low hanging fruit for optimization -- thus I am leaving this comment here so I can remember to come
+            // back and optmize the below.  /TODO
+            for (auto num : nums) {
+                const BlockHeight height = heightForTxNum(num).value(); // may throw, same deal
 
-                    // Assumption for this loop: the nums are in order!
-                    if (optToHeight && height >= *optToHeight) break; // threshold of "to height" reached
-                    else if (height < fromHeight) continue; // keep looping until we hit a height that at least "from height"
+                // Assumption for this loop: the nums are in order!
+                if (optToHeight && height >= *optToHeight) break; // threshold of "to height" reached
+                else if (height < fromHeight) continue; // keep looping until we hit a height that at least "from height"
 
-                    const auto hash = hashForTxNum(num).value(); // may throw, but that indicates some database inconsistency. we catch below
-                    ret.emplace_back(/* HistoryItem: */ hash, int(height));
-                }
+                const auto hash = hashForTxNum(num).value(); // may throw, but that indicates some database inconsistency
+                ret.emplace_back(/* HistoryItem: */ hash, int(height));
             }
         }
-        if (unconf) {
-            auto [mempool, lock] = this->mempool();
-            if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
-                const auto & txvec = it->second;
-                IncrementCtrAndThrowIfExceedsMaxHistory(txvec.size());
-                ret.reserve(ret.size() + txvec.size());
-                for (const auto & tx : txvec)
-                    ret.emplace_back(/* HistoryItem: */ tx->hash, tx->hasUnconfirmedParents() ? -1 : 0, tx->fee);
-            }
+    }
+    if (unconf) {
+        auto [mempool, lock] = this->mempool();
+        if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
+            const auto & txvec = it->second;
+            IncrementCtrAndThrowIfExceedsMaxHistory(txvec.size());
+            ret.reserve(ret.size() + txvec.size());
+            for (const auto & tx : txvec)
+                ret.emplace_back(/* HistoryItem: */ tx->hash, tx->hasUnconfirmedParents() ? -1 : 0, tx->fee);
         }
-    } catch (const std::exception &e) {
-        Warning(Log::Magenta) << __func__ << ": " << e.what();
     }
     return ret;
 }
@@ -4669,128 +4666,124 @@ auto Storage::listUnspent(const HashX & hashX, const TokenFilterOption tokenFilt
     UnspentItems ret;
     if (hashX.length() != HashLen)
         return ret;
-    try {
-        auto ShouldFilter = [tokenFilter](const bitcoin::token::OutputDataPtr & p) { return ShouldTokenFilter(tokenFilter, p); };
-        auto IncrementCtrAndThrowIfExceedsMaxHistory = GetMaxHistoryCtrFunc("Unspent UTXOs",
-                                                                            QString("scripthash %1").arg(QString(hashX.toHex())),
-                                                                            options->maxHistory);
-        constexpr size_t iota = 10; // we initially reserve this many items in the returned array in order to prevent redundant allocations in the common case.
-        std::unordered_set<TXO> mempoolConfirmedSpends;
-        mempoolConfirmedSpends.reserve(iota);
-        ret.reserve(iota);
+    auto ShouldFilter = [tokenFilter](const bitcoin::token::OutputDataPtr & p) { return ShouldTokenFilter(tokenFilter, p); };
+    auto IncrementCtrAndThrowIfExceedsMaxHistory = GetMaxHistoryCtrFunc("Unspent UTXOs",
+                                                                        QString("scripthash %1").arg(QString(hashX.toHex())),
+                                                                        options->maxHistory);
+    constexpr size_t iota = 10; // we initially reserve this many items in the returned array in order to prevent redundant allocations in the common case.
+    std::unordered_set<TXO> mempoolConfirmedSpends;
+    mempoolConfirmedSpends.reserve(iota);
+    ret.reserve(iota);
+    {
+        // take shared lock (ensure history doesn't mutate from underneath our feet)
+        SharedLockGuard g(p->blocksLock);
+        const TxNum veryHighTxNum = getTxNum() + 100000000;  // pick an absurdly high TxNum that is 100 million past current. This is a fudge so sorting works ok for unconfirmed tx's so that they appear at the end.
         {
-            // take shared lock (ensure history doesn't mutate from underneath our feet)
-            SharedLockGuard g(p->blocksLock);
-            const TxNum veryHighTxNum = getTxNum() + 100000000;  // pick an absurdly high TxNum that is 100 million past current. This is a fudge so sorting works ok for unconfirmed tx's so that they appear at the end.
-            {
-                // grab mempool utxos for scripthash -- we do mempool first so as to build the "mempoolConfirmedSpends" set as we iterate.
-                auto [mempool, lock] = this->mempool(); // shared lock
-                if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
-                    const auto & txvec = it->second;
-                    for (const auto & tx : txvec) {
-                        if (!tx) {
-                            // defensive programming. should never happen
-                            Warning() << "Cannot find tx for sh " << hashX.toHex() << ". FIXME!!";
-                            continue;
+            // grab mempool utxos for scripthash -- we do mempool first so as to build the "mempoolConfirmedSpends" set as we iterate.
+            auto [mempool, lock] = this->mempool(); // shared lock
+            if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
+                const auto & txvec = it->second;
+                for (const auto & tx : txvec) {
+                    if (!tx) {
+                        // defensive programming. should never happen
+                        Warning() << "Cannot find tx for sh " << hashX.toHex() << ". FIXME!!";
+                        continue;
+                    }
+                    if (auto it2 = tx->hashXs.find(hashX); it2 != tx->hashXs.end()) [[likely]] {
+                        const auto & ioinfo = it2->second;
+                        // make sure to put any confirmed spends we see now in the "mempool confirmed spends" set
+                        // so we know not to include them in the list of utxos from the DB later in this function!
+                        for (const auto & [txo, txoinfo] : ioinfo.confirmedSpends) {
+                            mempoolConfirmedSpends.insert(txo);
                         }
-                        if (auto it2 = tx->hashXs.find(hashX); it2 != tx->hashXs.end()) [[likely]] {
-                            const auto & ioinfo = it2->second;
-                            // make sure to put any confirmed spends we see now in the "mempool confirmed spends" set
-                            // so we know not to include them in the list of utxos from the DB later in this function!
-                            for (const auto & [txo, txoinfo] : ioinfo.confirmedSpends) {
-                                mempoolConfirmedSpends.insert(txo);
-                            }
 
-                            // throw if we would iterate too much below
-                            IncrementCtrAndThrowIfExceedsMaxHistory(ioinfo.utxo.size());
+                        // throw if we would iterate too much below
+                        IncrementCtrAndThrowIfExceedsMaxHistory(ioinfo.utxo.size());
 
-                            for (const auto ionum : ioinfo.utxo) {
-                                if (decltype(tx->txos.cbegin()) it3;
-                                        ionum < tx->txos.size() && (it3 = tx->txos.cbegin() + ionum)->isValid()) [[likely]]
-                                {
-                                    if (ShouldFilter(it3->tokenDataPtr))
-                                        continue;
-                                    ret.push_back(UnspentItem{
-                                        { tx->hash, 0 /* always put 0 for height here */, tx->fee }, // base HistoryItem
-                                        ionum, // .tx_pos
-                                        it3->amount,  // .value
-                                        TxNum(1) + veryHighTxNum + TxNum(tx->hasUnconfirmedParents() ? 1 : 0), // .txNum (this is fudged for sorting at the end properly)
-                                        it3->tokenDataPtr, // .token_data
-                                    });
-                                } else {
-                                    // this should never happen!
-                                    Warning() << "Cannot find txo " << ionum << " for sh " << hashX.toHex() << " in tx " << tx->hash.toHex();
+                        for (const auto ionum : ioinfo.utxo) {
+                            if (decltype(tx->txos.cbegin()) it3;
+                                    ionum < tx->txos.size() && (it3 = tx->txos.cbegin() + ionum)->isValid()) [[likely]]
+                            {
+                                if (ShouldFilter(it3->tokenDataPtr))
                                     continue;
-                                }
+                                ret.push_back(UnspentItem{
+                                    { tx->hash, 0 /* always put 0 for height here */, tx->fee }, // base HistoryItem
+                                    ionum, // .tx_pos
+                                    it3->amount,  // .value
+                                    TxNum(1) + veryHighTxNum + TxNum(tx->hasUnconfirmedParents() ? 1 : 0), // .txNum (this is fudged for sorting at the end properly)
+                                    it3->tokenDataPtr, // .token_data
+                                });
+                            } else {
+                                // this should never happen!
+                                Warning() << "Cannot find txo " << ionum << " for sh " << hashX.toHex() << " in tx " << tx->hash.toHex();
+                                continue;
                             }
-                        } else {
-                            // defensive programming. should never happen
-                            Warning() << "Cannot find scripthash " << hashX.toHex() << " in tx 'hashX -> IOInfo' map for tx " << tx->hash.toHex() << ". FIXME!";
                         }
+                    } else {
+                        // defensive programming. should never happen
+                        Warning() << "Cannot find scripthash " << hashX.toHex() << " in tx 'hashX -> IOInfo' map for tx " << tx->hash.toHex() << ". FIXME!";
                     }
                 }
-            } // release mempool lock
-            { // begin confirmed/db search
-                std::unique_ptr<rocksdb::Iterator> iter(p->db->NewIterator(p->db.defReadOpts, p->db.shunspent));
-                if (!iter) [[unlikely]] throw DatabaseError("Unable to obtain an iterator to the shunspent db"); // should never happen
-                const rocksdb::Slice prefix = ToSlice(hashX); // points to data in hashX
+            }
+        } // release mempool lock
+        { // begin confirmed/db search
+            std::unique_ptr<rocksdb::Iterator> iter(p->db->NewIterator(p->db.defReadOpts, p->db.shunspent));
+            if (!iter) [[unlikely]] throw DatabaseError("Unable to obtain an iterator to the shunspent db"); // should never happen
+            const rocksdb::Slice prefix = ToSlice(hashX); // points to data in hashX
 
-                // Search table for all keys that start with hashx's bytes. Note: the loop end-condition is strange.
-                // See: https://github.com/facebook/rocksdb/wiki/Prefix-Seek-API-Changes#transition-to-the-new-usage
-                rocksdb::Slice key;
-                using CTXOVec = std::vector<std::pair<CompactTXO, SHUnspentValue>>;
-                CTXOVec ctxoVec;
-                constexpr size_t reserveBytes = 256u;
-                static_assert(sizeof(CTXOVec::value_type) < reserveBytes);
-                ctxoVec.reserve(reserveBytes / sizeof(CTXOVec::value_type)); // rough guess -- pre-allocate ~256 bytes
-                // we do it this way as two separate loops in order to avoid the expensive heightForTxNum lookups below in
-                // the case where the history is huge.
-                for (iter->Seek(prefix); iter->Valid() && (key = iter->key()).starts_with(prefix); iter->Next()) {
-                    IncrementCtrAndThrowIfExceedsMaxHistory();
-                    bool ok;
-                    auto shval = Deserialize<SHUnspentValue>(FromSlice(iter->value()), &ok);
-                    if (!ok || !shval.valid) [[unlikely]] {
-                        auto ctxo = extractCompactTXOFromShunspentKey(key, false); /* may throw if size is bad, etc */
-                        throw InternalError(QString("Bad SHUnspentValue in db for ctxo %1, script_hash: %2")
-                                            .arg(ctxo.toString(), QString(hashX.toHex())));
-                    }
-                    if (!bitcoin::MoneyRange(shval.amount)) [[unlikely]] {
-                        auto ctxo = extractCompactTXOFromShunspentKey(key, false); /* may throw if size is bad, etc */
-                        throw InternalError(QString("Out-of-range amount in db for ctxo %1, script_hash %2: %3")
-                                            .arg(ctxo.toString(), QString(hashX.toHex())).arg(shval.amount / shval.amount.satoshi()));
-                    }
-                    if (ShouldFilter(shval.tokenDataPtr))
-                        continue;
+            // Search table for all keys that start with hashx's bytes. Note: the loop end-condition is strange.
+            // See: https://github.com/facebook/rocksdb/wiki/Prefix-Seek-API-Changes#transition-to-the-new-usage
+            rocksdb::Slice key;
+            using CTXOVec = std::vector<std::pair<CompactTXO, SHUnspentValue>>;
+            CTXOVec ctxoVec;
+            constexpr size_t reserveBytes = 256u;
+            static_assert(sizeof(CTXOVec::value_type) < reserveBytes);
+            ctxoVec.reserve(reserveBytes / sizeof(CTXOVec::value_type)); // rough guess -- pre-allocate ~256 bytes
+            // we do it this way as two separate loops in order to avoid the expensive heightForTxNum lookups below in
+            // the case where the history is huge.
+            for (iter->Seek(prefix); iter->Valid() && (key = iter->key()).starts_with(prefix); iter->Next()) {
+                IncrementCtrAndThrowIfExceedsMaxHistory();
+                bool ok;
+                auto shval = Deserialize<SHUnspentValue>(FromSlice(iter->value()), &ok);
+                if (!ok || !shval.valid) [[unlikely]] {
                     auto ctxo = extractCompactTXOFromShunspentKey(key, false); /* may throw if size is bad, etc */
-                    ctxoVec.emplace_back(std::move(ctxo), std::move(shval));
+                    throw InternalError(QString("Bad SHUnspentValue in db for ctxo %1, script_hash: %2")
+                                        .arg(ctxo.toString(), QString(hashX.toHex())));
                 }
-                for (auto & [ctxo, shval] : ctxoVec) {
-                    const auto hash = hashForTxNum(ctxo.txNum()).value(); // may throw, but that indicates some database inconsistency. we catch below
-                    const auto height = heightForTxNum(ctxo.txNum()).value(); // may throw, same deal
-                    const TXO txo{ hash, ctxo.N() };
-                    if (mempoolConfirmedSpends.count(txo))
-                        // Skip items that are spent in mempool. This fixes a bug in Fulcrum 1.0.2 or earlier where the
-                        // confirmed spends in the mempool were still appearing in the listunspent utxos.
-                        continue;
-                    ret.push_back(UnspentItem{
-                        { hash, int(height), {} }, // base HistoryItem
-                        txo.outN, // .tx_pos
-                        shval.amount, // .value
-                        ctxo.txNum(), // .txNum
-                        std::move(shval.tokenDataPtr), // .token_data
-                    });
+                if (!bitcoin::MoneyRange(shval.amount)) [[unlikely]] {
+                    auto ctxo = extractCompactTXOFromShunspentKey(key, false); /* may throw if size is bad, etc */
+                    throw InternalError(QString("Out-of-range amount in db for ctxo %1, script_hash %2: %3")
+                                        .arg(ctxo.toString(), QString(hashX.toHex())).arg(shval.amount / shval.amount.satoshi()));
                 }
-            } // end confirmed/db search
-        } // release blocks lock
-        std::sort(ret.begin(), ret.end());
-        if (const auto sz = ret.size(), cap = ret.capacity(); cap - sz > iota && sz > 0 && double(cap)/double(sz) > 1.20)
-            // we only do this if we're wasting enough space (at least iota, and at least 20% space wasted),
-            // otherwise we don't bother since this returned object is fairly ephemeral and for smallish disparities
-            // between capacity and size, it's fine.
-            ret.shrink_to_fit();
-    } catch (const std::exception &e) {
-        Warning(Log::Magenta) << __func__ << ": " << e.what();
-    }
+                if (ShouldFilter(shval.tokenDataPtr))
+                    continue;
+                auto ctxo = extractCompactTXOFromShunspentKey(key, false); /* may throw if size is bad, etc */
+                ctxoVec.emplace_back(std::move(ctxo), std::move(shval));
+            }
+            for (auto & [ctxo, shval] : ctxoVec) {
+                const auto hash = hashForTxNum(ctxo.txNum()).value(); // may throw, but that indicates some database inconsistency
+                const auto height = heightForTxNum(ctxo.txNum()).value(); // may throw, same deal
+                const TXO txo{ hash, ctxo.N() };
+                if (mempoolConfirmedSpends.count(txo))
+                    // Skip items that are spent in mempool. This fixes a bug in Fulcrum 1.0.2 or earlier where the
+                    // confirmed spends in the mempool were still appearing in the listunspent utxos.
+                    continue;
+                ret.push_back(UnspentItem{
+                    { hash, int(height), {} }, // base HistoryItem
+                    txo.outN, // .tx_pos
+                    shval.amount, // .value
+                    ctxo.txNum(), // .txNum
+                    std::move(shval.tokenDataPtr), // .token_data
+                });
+            }
+        } // end confirmed/db search
+    } // release blocks lock
+    std::sort(ret.begin(), ret.end());
+    if (const auto sz = ret.size(), cap = ret.capacity(); cap - sz > iota && sz > 0 && double(cap)/double(sz) > 1.20)
+        // we only do this if we're wasting enough space (at least iota, and at least 20% space wasted),
+        // otherwise we don't bother since this returned object is fairly ephemeral and for smallish disparities
+        // between capacity and size, it's fine.
+        ret.shrink_to_fit();
     return ret;
 }
 
@@ -4803,71 +4796,67 @@ auto Storage::getBalance(const HashX &hashX, TokenFilterOption tokenFilter) cons
     auto IncrementCtrAndThrowIfExceedsMaxHistory = GetMaxHistoryCtrFunc("GetBalance UTXOs",
                                                                         QString("scripthash %1").arg(QString(hashX.toHex())),
                                                                         options->maxHistory);
-    try {
-        // take shared lock (ensure history doesn't mutate from underneath our feet)
-        SharedLockGuard g(p->blocksLock);
-        {
-            // confirmed -- read from db using an iterator
-            std::unique_ptr<rocksdb::Iterator> iter(p->db->NewIterator(p->db.defReadOpts, p->db.shunspent));
-            if (!iter) [[unlikely]] throw DatabaseError("Unable to obtain an iterator to the shunspent db"); // should never happen
-            const rocksdb::Slice prefix = ToSlice(hashX); // points to data in hashX
+    // take shared lock (ensure history doesn't mutate from underneath our feet)
+    SharedLockGuard g(p->blocksLock);
+    {
+        // confirmed -- read from db using an iterator
+        std::unique_ptr<rocksdb::Iterator> iter(p->db->NewIterator(p->db.defReadOpts, p->db.shunspent));
+        if (!iter) [[unlikely]] throw DatabaseError("Unable to obtain an iterator to the shunspent db"); // should never happen
+        const rocksdb::Slice prefix = ToSlice(hashX); // points to data in hashX
 
-            // Search table for all keys that start with hashx's bytes. Note: the loop end-condition is strange.
-            // See: https://github.com/facebook/rocksdb/wiki/Prefix-Seek-API-Changes#transition-to-the-new-usage
-            rocksdb::Slice key;
-            for (iter->Seek(prefix); iter->Valid() && (key = iter->key()).starts_with(prefix); iter->Next()) {
-                IncrementCtrAndThrowIfExceedsMaxHistory(); // throw if we are iterating too much
-                const CompactTXO ctxo = extractCompactTXOFromShunspentKey(key, false); // may throw if key has the wrong size, etc
-                bool ok;
-                const auto & [valid, amount, tokenDataPtr] = Deserialize<SHUnspentValue>(FromSlice(iter->value()), &ok);
-                if (!ok || !valid) [[unlikely]]
-                    throw InternalError(QString("Bad SHUnspentValue in db for ctxo %1 (%2)").arg(ctxo.toString(), QString(hashX.toHex())));
-                if (!bitcoin::MoneyRange(amount)) [[unlikely]]
-                    throw InternalError(QString("Out-of-range amount in db for ctxo %1: %2").arg(ctxo.toString()).arg(amount / amount.satoshi()));
-                if ( ! ShouldFilter(tokenDataPtr)) {
-                    ret.first += amount; // tally the result
-                }
-            }
-            if (!bitcoin::MoneyRange(ret.first)) [[unlikely]] {
-                ret.first = bitcoin::Amount::zero();
-                throw InternalError(QString("Out-of-range total in db for getBalance on scripthash: %1").arg(QString(hashX.toHex())));
+        // Search table for all keys that start with hashx's bytes. Note: the loop end-condition is strange.
+        // See: https://github.com/facebook/rocksdb/wiki/Prefix-Seek-API-Changes#transition-to-the-new-usage
+        rocksdb::Slice key;
+        for (iter->Seek(prefix); iter->Valid() && (key = iter->key()).starts_with(prefix); iter->Next()) {
+            IncrementCtrAndThrowIfExceedsMaxHistory(); // throw if we are iterating too much
+            const CompactTXO ctxo = extractCompactTXOFromShunspentKey(key, false); // may throw if key has the wrong size, etc
+            bool ok;
+            const auto & [valid, amount, tokenDataPtr] = Deserialize<SHUnspentValue>(FromSlice(iter->value()), &ok);
+            if (!ok || !valid) [[unlikely]]
+                throw InternalError(QString("Bad SHUnspentValue in db for ctxo %1 (%2)").arg(ctxo.toString(), QString(hashX.toHex())));
+            if (!bitcoin::MoneyRange(amount)) [[unlikely]]
+                throw InternalError(QString("Out-of-range amount in db for ctxo %1: %2").arg(ctxo.toString()).arg(amount / amount.satoshi()));
+            if ( ! ShouldFilter(tokenDataPtr)) {
+                ret.first += amount; // tally the result
             }
         }
-        {
-            // unconfirmed -- check mempool
-            auto [mempool, lock] = this->mempool(); // shared (read only) lock is held until scope end
-            if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
-                // for all tx's involving scripthash
-                bitcoin::Amount utxos, spends;
-                for (const auto & tx : it->second) {
-                    assert(bool(tx));
-                    auto it2 = tx->hashXs.find(hashX);
-                    if (it2 == tx->hashXs.end()) [[unlikely]] {
-                        throw InternalError(QString("scripthash %1 lists tx %2, which then lacks the IOInfo for said hashX! FIXME!")
-                                            .arg(QString(hashX.toHex()), QString(tx->hash.toHex())));
-                    }
-                    auto & info = it2->second;
-                    IncrementCtrAndThrowIfExceedsMaxHistory(info.confirmedSpends.size() + info.utxo.size()); // throw if >maxHistory
-                    for (const auto & [txo, txoinfo] : info.confirmedSpends) {
-                        if ( ! ShouldFilter(txoinfo.tokenDataPtr))
-                            spends += txoinfo.amount;
-                    }
-                    for (const auto ionum : info.utxo) {
-                        if (decltype(tx->txos.cbegin()) it3; ionum >= tx->txos.size()
-                                                             || !(it3 = tx->txos.cbegin() + ionum)->isValid() ) [[unlikely]]
-                        {
-                            throw InternalError(QString("scripthash %1 lists tx %2, which then lacks a valid TXO IONum %3 for said hashX! FIXME!")
-                                                .arg(QString(hashX.toHex()), QString(tx->hash.toHex())).arg(ionum));
-                        } else if ( ! ShouldFilter(it3->tokenDataPtr)) {
-                            utxos += it3->amount;
-                        }
+        if (!bitcoin::MoneyRange(ret.first)) [[unlikely]] {
+            ret.first = bitcoin::Amount::zero();
+            throw InternalError(QString("Out-of-range total in db for getBalance on scripthash: %1").arg(QString(hashX.toHex())));
+        }
+    }
+    {
+        // unconfirmed -- check mempool
+        auto [mempool, lock] = this->mempool(); // shared (read only) lock is held until scope end
+        if (auto it = mempool.hashXTxs.find(hashX); it != mempool.hashXTxs.end()) {
+            // for all tx's involving scripthash
+            bitcoin::Amount utxos, spends;
+            for (const auto & tx : it->second) {
+                assert(bool(tx));
+                auto it2 = tx->hashXs.find(hashX);
+                if (it2 == tx->hashXs.end()) [[unlikely]] {
+                    throw InternalError(QString("scripthash %1 lists tx %2, which then lacks the IOInfo for said hashX! FIXME!")
+                                        .arg(QString(hashX.toHex()), QString(tx->hash.toHex())));
+                }
+                auto & info = it2->second;
+                IncrementCtrAndThrowIfExceedsMaxHistory(info.confirmedSpends.size() + info.utxo.size()); // throw if >maxHistory
+                for (const auto & [txo, txoinfo] : info.confirmedSpends) {
+                    if ( ! ShouldFilter(txoinfo.tokenDataPtr))
+                        spends += txoinfo.amount;
+                }
+                for (const auto ionum : info.utxo) {
+                    if (decltype(tx->txos.cbegin()) it3; ionum >= tx->txos.size()
+                                                         || !(it3 = tx->txos.cbegin() + ionum)->isValid() ) [[unlikely]]
+                    {
+                        throw InternalError(QString("scripthash %1 lists tx %2, which then lacks a valid TXO IONum %3 for said hashX! FIXME!")
+                                            .arg(QString(hashX.toHex()), QString(tx->hash.toHex())).arg(ionum));
+                    } else if ( ! ShouldFilter(it3->tokenDataPtr)) {
+                        utxos += it3->amount;
                     }
                 }
-                ret.second = utxos - spends; // note this may not be MoneyRange (may be negative), which is ok.
             }
+            ret.second = utxos - spends; // note this may not be MoneyRange (may be negative), which is ok.
         }
-    } catch (const std::exception &e) {
-        Warning(Log::Magenta) << __func__ << ": " << e.what();
     }
     return ret;
 }

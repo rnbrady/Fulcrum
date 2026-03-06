@@ -185,7 +185,8 @@ void SrvMgr::startServers()
 
         // kicking
         connect(this, &SrvMgr::kickById, srv, qOverload<IdMixin::Id>(&ServerBase::killClient));
-        connect(this, &SrvMgr::kickByAddress, srv, &ServerBase::killClientsByAddress);
+        connect(this, &SrvMgr::kickByAddress, srv, qOverload<const QHostAddress &>(&ServerBase::killClientsByAddress));
+        connect(this, &SrvMgr::kickByAddressWithReason, srv, qOverload<const QHostAddress &, const QString &>(&ServerBase::killClientsByAddress));
 
         // max_buffer changes
         connect(this, &SrvMgr::requestMaxBufferChange, srv, &ServerBase::applyMaxBufferToAllClients);
@@ -595,7 +596,7 @@ void SrvMgr::globalSubsLimitReached()
         }
         if (max > 0) [[likely]] {
             Log() << "Global subs limit reached, kicking all clients for IP " << maxIP.toString() << " (subs: " << max << ")";
-            emit kickByAddress(maxIP); // kick!
+            emit kickByAddressWithReason(maxIP, QStringLiteral("Global subscription limit reached, disconnecting")); // kick with notification!
         } else {
             DebugM("Global subs limit reached, but could not find a client to kick (num per-IP-datas: ", tableSize, ")");
         }

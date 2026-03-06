@@ -115,6 +115,8 @@ signals:
     /// Connected to each Server instance's `killClientsByAddress` slot.  All clients (if any) that exactly match the
     /// specified address will be immediately disconnected.
     void kickByAddress(const QHostAddress &);
+    /// Like kickByAddress but sends a JSON-RPC error notification with the given reason before disconnecting.
+    void kickByAddressWithReason(const QHostAddress &, const QString &reason);
 
     /// Connected to the peermgr (if it's valid). Kicks all peers matching the specified hostname suffix.
     /// This is emitted from within on_banPeersWithSuffix, but also from AdminServer rpc_rmpeer.
