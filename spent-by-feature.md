@@ -129,14 +129,26 @@ Mempool entries for confirmed txs are removed from `spentByMap` as those spends 
 
 ## Performance
 
-- **DB size:** ~9 bytes per spent output. For ~800M spent outputs (BCH mainnet), ~7.2 GB additional.
+- **DB size math:** each `spent_by` row stores a 35-byte TXO key + 9-byte CompactTXO value = **44 bytes/spent output** before LSM metadata effects.
+- **Measured sample density:** on a local test DB, `spent_by` had `1,767,954` entries using `75,199,621` SST bytes, or **42.53 bytes/entry**.
+- **Sizing table (GiB):**
+
+| Spent outputs | 44 B schema math | 42.53 B measured density |
+|---|---:|---:|
+| 500M | 20.5 | 19.8 |
+| 600M | 24.6 | 23.8 |
+| 700M | 28.7 | 27.7 |
+| 800M | 32.8 | 31.7 |
+| 900M | 36.9 | 35.6 |
+
+- **Planning headroom:** because RocksDB compaction/WAL can temporarily inflate space usage, provision additional free disk beyond steady-state estimates.
 - **Write overhead:** One additional key-value pair per input in the existing `WriteBatch` during block processing.
 - **Query overhead:** One DB read per vout in verbose `transaction.get` (typically 2-5 reads per tx).
 - **Mempool overhead:** One hash map entry per spent output in mempool.
 
 ## Limitations
 
-- **No retrospective backfill.** Enabling the feature on an existing DB only populates entries for new blocks going forward. Historical blocks require a full resync. A future enhancement could add background backfill following the RPA index rebuild pattern in Controller.
+- **Backfill can take time on existing DBs.** If enabled after initial sync, Fulcrum now backfills historical `spent_by` data from the last synced height to tip in the background. Full resync is not required, but the one-time backfill pass may take a while depending on chain height and hardware.
 
 ## Files changed
 
